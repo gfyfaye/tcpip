@@ -4,7 +4,9 @@
 
 
 #include "checksum.h"
+#include "debug.h"
 #include "udp.h"
+#include "timing.h"
 
 #pragma pack(push, 1)
 
@@ -21,13 +23,14 @@ struct Ipv4Header {
         uint32_t destIP;
     //options go here
 };
+#pragma pack(pop)
 
 #include "tcp.h"
 
-void handle_ipv4 (int fd, uint8_t* packet, ssize_t n, uint8_t* local_mac, EthernetHeader* eth, UdpSocketManager& socket_manager, ConnectionTable& connection_table) {
+void handle_ipv4 (int fd, uint8_t* packet, ssize_t n, uint8_t* local_mac, EthernetHeader* eth, UdpSocketManager& socket_manager, ConnectionTable& connection_table, PacketTimes& times) {
 
     if ( n < static_cast<ssize_t>(sizeof(Ipv4Header))) {
-        std::cout << "Packet too short to contain an IPv4 Packet\n" << std::endl;
+        LOG("Packet too short to contain an IPv4 Packet");
         return;
     }
 
@@ -56,17 +59,19 @@ void handle_ipv4 (int fd, uint8_t* packet, ssize_t n, uint8_t* local_mac, Ethern
         return;
     }
 
-    std::cout << "ttl: " << static_cast<int>(ip->ttl) << std::endl;
-    std::cout << "protocol: " << static_cast<int>(ip->protocol) << std::endl;
-    std::cout << "real length: " << real_length << std::endl;
-    std::cout << "source IP: " << src_ip << std::endl;
-    std::cout << "dest IP: " << dest_ip << std::endl;
+    LOG("ttl: " << static_cast<int>(ip->ttl));
+    LOG("protocol: " << static_cast<int>(ip->protocol));
+    LOG("real length: " << real_length);
+    LOG("source IP: " << src_ip);
+    LOG("dest IP: " << dest_ip);
+
+    times.ip_time = now_ns() - times.start;
 
     if (ip->protocol == 17) {
-        handle_udp(packet + real_length, n - static_cast<ssize_t>(real_length), socket_manager);
+        handle_udp(packet + real_length, n - static_cast<ssize_t>(real_length), socket_manager, times);
     }
 
     if (ip->protocol == 6) {
-        handle_tcp(fd, packet + real_length, n - static_cast<ssize_t>(real_length), src_ip, dest_ip, local_mac, eth, ip, connection_table);
+        handle_tcp(fd, packet + real_length, n - static_cast<ssize_t>(real_length), src_ip, dest_ip, local_mac, eth, ip, connection_table, times);
     }
 }

@@ -7,8 +7,9 @@
 #include <arpa/inet.h>
 
 #include "checksum.h"
+#include "debug.h"
 #include "spsc_queue.h"
-
+#include "timing.h"
 #pragma pack(push, 1)
 
 struct UdpHeader {
@@ -17,27 +18,24 @@ struct UdpHeader {
     uint16_t length;
     uint16_t checksum;
 };
+#pragma pack(pop)
 
 constexpr size_t UDP_QUEUE_CAPACITY = 1024;
 using UdpQueue = SPSCQueue<std::span<const uint8_t>, UDP_QUEUE_CAPACITY>;
 using UdpSocketManager = std::unordered_map<uint16_t, std::unique_ptr<UdpQueue>>;
 
-void handle_udp (const uint8_t* packet, ssize_t n, UdpSocketManager& socket_manager) {
+void handle_udp (const uint8_t* packet, ssize_t n, UdpSocketManager& socket_manager, PacketTimes& times) {
 
     if (static_cast<ssize_t>(sizeof(UdpHeader)) > n) {
-        std::cout << "Packet too short to contain a UDP Packet\n" << std::endl;
+        LOG("Packet too short to contain a UDP Packet");
         return;
     }
-    std::cout << "UDP\n" << std::endl;
-
+    LOG("UDP");
 
     const UdpHeader* udp = reinterpret_cast<const UdpHeader*>(packet);
 
     uint16_t source_port = ntohs(udp->source_port);
     uint16_t dest_port = ntohs(udp->dest_port);
-
-    std::cout << "UDP source port: " << source_port << std::endl;
-    std::cout << "UDP dest port: " << dest_port << std::endl;
 
     if (ntohs(udp->length) < sizeof(UdpHeader)) {
         return;
@@ -51,4 +49,6 @@ void handle_udp (const uint8_t* packet, ssize_t n, UdpSocketManager& socket_mana
     if (it != socket_manager.end()) {
         it->second->push(payload);
     }
+
+    times.l4_time = now_ns() - times.start;
 }

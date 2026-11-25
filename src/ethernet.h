@@ -6,6 +6,9 @@
 #include <cstring>
 #include <unistd.h>
 #include <iomanip>
+#include <string>
+
+#include "debug.h"
 
 #pragma pack(push, 1)
 struct EthernetHeader {
@@ -13,11 +16,12 @@ struct EthernetHeader {
     uint8_t src_mac[6];
     uint16_t ethertype;
 };
+#pragma pack(pop)
 
-void print_mac(const uint8_t* mac) {
-    for (int i = 0; i < 6; ++i) {
-        std::cout << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(mac[i]);
-        if (i < 5) std::cout << ":";
-    }
-    std::cout << std::endl;
+//format a MAC as "aa:bb:cc:dd:ee:ff" for LOG()
+std::string mac_str(const uint8_t* mac) {
+    char out[18];
+    std::snprintf(out, sizeof(out), "%02x:%02x:%02x:%02x:%02x:%02x",
+                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return out;
 }

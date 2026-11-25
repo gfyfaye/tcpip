@@ -1,8 +1,8 @@
 # tcpip-stack — notes
 
 ## overview
-TCP/IP stack from scratch to understand low-level networking and investigate where latency and jitter live in the stack
-runs in a Docker container (ubuntu) because macOS doesn't have `/dev/net/tun` - ARM64 container
+TCP/IP stack from scratch to understand networking and investigate where latency comes from
+Runs in a Docker container (Linux virtual machine) because macOS doesn't have a TAP device `/dev/net/tun` that would allow me to read raw Ethernet frames
 
 ## progress
 
