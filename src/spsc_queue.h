@@ -26,9 +26,21 @@ public:
             return false;
         }
         size_t write_idx = wrap_index(write);
+        buffer[write_idx] = item;
+        write++;
+        return true;
+    }
+
+    //r-value overload
+    bool push(T&& item) {
+        if (is_full()) {
+            return false;
+        }
+        size_t write_idx = wrap_index(write);
         buffer[write_idx] = std::move(item);
         write++;
         return true;
+
     }
     
     std::optional<T> pop() {

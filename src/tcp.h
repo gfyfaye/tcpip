@@ -5,6 +5,7 @@
 
 #include "checksum.h"
 #include "debug.h"
+#include "retransmit.h"
 
 //for each socket connection
 enum class TCPState {
@@ -60,6 +61,8 @@ struct Tcb {
     uint32_t RCV_NXT; //seq # - next expected to receive
     uint16_t RCV_WND; //buffer space available - flow control
     std::vector<uint8_t> recv_buffer;
+    Retransmitter retransmitter;
+    uint8_t peer_mac[6] = {}; //client's MAC, saved at SYN so we can send without an incoming packet
 };
 
 namespace std {
@@ -80,49 +83,75 @@ namespace std {
 constexpr size_t WINDOW_CAPACITY = 4096;
 using ConnectionTable = std::unordered_map<ConnectionKey, Tcb>;
 
-void send_tcp_reply(int fd, EthernetHeader* eth, Ipv4Header* ip, TcpHeader* tcp, Tcb& tcb, uint8_t* local_mac,
-                     uint32_t src_ip, uint32_t dest_ip, uint8_t reply_flags,
-                     const uint8_t* payload_ptr, ssize_t payload_length) {
-    tcp->flags = reply_flags;
-    
-    size_t total_header_size = sizeof(EthernetHeader) + sizeof(Ipv4Header) + sizeof(TcpHeader) + payload_length;
+//builds a full eth + ip + tcp frame in its own buffer and sends it
+//IPs are network order (as stored in ConnectionKey); ports, seq, ack, window are host order
+void send_segment(int fd, const uint8_t* src_mac, const uint8_t* dst_mac,
+                  uint32_t src_ip, uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
+                  uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
+                  const uint8_t* payload, size_t len) {
+    constexpr size_t HEADERS_SIZE = sizeof(EthernetHeader) + sizeof(Ipv4Header) + sizeof(TcpHeader);
+    uint8_t frame[1514] = {}; //{} zeroes the buffer
+    if (HEADERS_SIZE + len > sizeof(frame)) {
+        LOG("segment too big for one frame");
+        return;
+    }
+
+    auto* eth = reinterpret_cast<EthernetHeader*>(frame);
+    auto* ip  = reinterpret_cast<Ipv4Header*>(frame + sizeof(EthernetHeader));
+    auto* tcp = reinterpret_cast<TcpHeader*>(frame + sizeof(EthernetHeader) + sizeof(Ipv4Header));
+    uint8_t* tcp_payload = frame + HEADERS_SIZE;
+
+    //ethernet
+    std::memcpy(eth->src_mac, src_mac, 6);
+    std::memcpy(eth->dst_mac, dst_mac, 6);
     eth->ethertype = htons(0x0800);
 
-    //swap MACs
-    uint8_t prev_dest_mac[6];
-    std::memcpy(prev_dest_mac, eth->src_mac, 6);
-    std::memcpy(eth->src_mac, local_mac, 6);
-    std::memcpy(eth->dst_mac, prev_dest_mac, 6);
-
-    uint32_t prev_src_ip = ip->sourceIP;
-    ip->sourceIP = ip->destIP;
-    ip->destIP = prev_src_ip;
-    ip->checksum = 0;
+    //ip - fields that used to come "for free" from the incoming packet are set by hand now
+    ip->version_ihl = 0x45; //IPv4, 5 * 4 = 20 byte header
+    ip->ttl = 64;
     ip->protocol = 6;
-
-    ip->total_length = htons(sizeof(Ipv4Header) + sizeof(TcpHeader) + payload_length);
-    tcp->data_offset_reserved = 5 << 4;
-
+    ip->total_length = htons(sizeof(Ipv4Header) + sizeof(TcpHeader) + len);
+    ip->sourceIP = src_ip;
+    ip->destIP = dst_ip;
     ip->checksum = htons(fold_and_generate(sum_words(reinterpret_cast<uint8_t*>(ip), sizeof(Ipv4Header), 0)));
 
-    uint16_t prev_src_port = tcp->src_port;
-    tcp->src_port = tcp->dest_port;
-    tcp->dest_port = prev_src_port;
-    tcp->checksum = 0;
+    //tcp
+    tcp->src_port = htons(src_port);
+    tcp->dest_port = htons(dst_port);
+    tcp->seq_num = htonl(seq);
+    tcp->ack_num = htonl(ack);
+    tcp->data_offset_reserved = 5 << 4;
+    tcp->flags = flags;
+    tcp->window_size = htons(window);
+    if (len > 0) std::memcpy(tcp_payload, payload, len);
 
-    tcp->seq_num = htonl((reply_flags & 0x02) ? tcb.SND_UNA : tcb.SND_NXT);
-    tcp->ack_num = htonl(tcb.RCV_NXT);
-    tcp->window_size = htons(tcb.RCV_WND);
-
-    TcpPseudoHeader pseudo_header {dest_ip, src_ip, 0, 6, htons(static_cast<uint16_t>(sizeof(TcpHeader) + payload_length))};
+    TcpPseudoHeader pseudo_header {src_ip, dst_ip, 0, 6, htons(static_cast<uint16_t>(sizeof(TcpHeader) + len))};
     uint32_t pseudo_sum = sum_words(reinterpret_cast<const uint8_t*>(&pseudo_header), sizeof(TcpPseudoHeader), 0);
-    uint32_t tcp_and_pseudo_sum = sum_words(reinterpret_cast<const uint8_t*>(tcp), sizeof(TcpHeader), pseudo_sum);
-    uint32_t all_sum = sum_words(payload_ptr, payload_length, tcp_and_pseudo_sum);
-    
+    uint32_t all_sum = sum_words(reinterpret_cast<const uint8_t*>(tcp), sizeof(TcpHeader) + len, pseudo_sum);
     tcp->checksum = htons(fold_and_generate(all_sum));
-    
-    write(fd, eth, total_header_size);
+
+    write(fd, frame, HEADERS_SIZE + len);
 }
+
+//reply to an incoming packet: our src = their dest, and vice versa
+void send_tcp_reply(int fd, EthernetHeader* eth, TcpHeader* tcp, Tcb& tcb, uint8_t* local_mac,
+                     uint32_t src_ip, uint32_t dest_ip, uint8_t reply_flags,
+                     const uint8_t* payload_ptr, ssize_t payload_length) {
+    uint32_t seq = (reply_flags & 0x02) ? tcb.SND_UNA : tcb.SND_NXT;
+    send_segment(fd, local_mac, eth->src_mac, dest_ip, src_ip,
+                 ntohs(tcp->dest_port), ntohs(tcp->src_port),
+                 seq, tcb.RCV_NXT, reply_flags, tcb.RCV_WND, payload_ptr, payload_length);
+}
+
+//resend an unACKed segment; no incoming packet, so everything comes from key + tcb + seg
+void send_retransmit(int fd, const uint8_t* local_mac, const ConnectionKey& key, const Tcb& tcb, const Segment& seg) {
+    LOG("retransmitting seq " << seg.seq_num);
+    send_segment(fd, local_mac, tcb.peer_mac, key.dest_ip, key.src_ip,
+                 key.dest_port, key.src_port,
+                 seg.seq_num, tcb.RCV_NXT, 0x18, tcb.RCV_WND, //PSH+ACK
+                 seg.contents.data(), seg.contents.size());
+}
+
 
 void handle_tcp (int fd, uint8_t* packet, ssize_t n, uint32_t src_ip, uint32_t dest_ip, uint8_t* local_mac, EthernetHeader* eth, Ipv4Header* ip, ConnectionTable& connection_table, PacketTimes& times) {
     if (static_cast<ssize_t>(sizeof(TcpHeader)) > n) {
@@ -166,11 +195,16 @@ void handle_tcp (int fd, uint8_t* packet, ssize_t n, uint32_t src_ip, uint32_t d
             rst_tcb.RCV_NXT = seq_num + payload_length + (FIN ? 1 : 0);
             rst_flags = 0x14; //RST + ACK
         }
-        send_tcp_reply(fd, eth, ip, tcp, rst_tcb, local_mac, src_ip, dest_ip, rst_flags, nullptr, 0);
+        send_tcp_reply(fd, eth, tcp, rst_tcb, local_mac, src_ip, dest_ip, rst_flags, nullptr, 0);
         return;
     }
 
     Tcb& tcb = connection_table[key];
+
+    //any ACK may confirm data we sent: drop it from the retransmit queue
+    if (ACK) {
+        tcb.retransmitter.on_ack(ack_num, now_ns());
+    }
 
     bool should_reply = false;
     uint8_t reply_flags = 0;
@@ -185,6 +219,7 @@ void handle_tcp (int fd, uint8_t* packet, ssize_t n, uint32_t src_ip, uint32_t d
         tcb.SND_NXT = 1;
         tcb.SND_UNA = 0; //we expect 0 back
         tcb.RCV_WND = WINDOW_CAPACITY;
+        std::memcpy(tcb.peer_mac, eth->src_mac, 6); //remember who to send to for retransmits
         should_reply = true;
         reply_flags = 0x12;
 
@@ -207,10 +242,10 @@ void handle_tcp (int fd, uint8_t* packet, ssize_t n, uint32_t src_ip, uint32_t d
             tcb.recv_buffer.insert(tcb.recv_buffer.end(), payload_ptr, payload_ptr + payload_length);
             tcb.RCV_NXT += payload_length;
 
-            //echo: reply has a 20-byte TCP header, so slide the payload right after it
-            uint8_t* send_out = packet + sizeof(TcpHeader);
-            std::memmove(send_out, payload_ptr, payload_length);
-            send_tcp_reply(fd, eth, ip, tcp, tcb, local_mac, src_ip, dest_ip, 0x18, send_out, payload_length); //PSH+ACK
+            //echo: send_segment copies the payload into its own frame, so no memmove needed
+            send_tcp_reply(fd, eth, tcp, tcb, local_mac, src_ip, dest_ip, 0x18, payload_ptr, payload_length); //PSH+ACK
+            //keep a copy until the client ACKs it
+            tcb.retransmitter.add(tcb.SND_NXT, now_ns(), payload_ptr, payload_length);
             tcb.SND_NXT += payload_length;
             return;
         }     
@@ -231,6 +266,6 @@ void handle_tcp (int fd, uint8_t* packet, ssize_t n, uint32_t src_ip, uint32_t d
 
     if (should_reply) {
         //plain ACK - no payload
-        send_tcp_reply(fd, eth, ip, tcp, tcb, local_mac, src_ip, dest_ip, reply_flags, nullptr, 0);
+        send_tcp_reply(fd, eth, tcp, tcb, local_mac, src_ip, dest_ip, reply_flags, nullptr, 0);
     }
 }
