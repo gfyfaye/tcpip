@@ -159,9 +159,7 @@ int main() {
             //for udp
             auto& q = ctx.socket_manager[9000];
             while (auto payload = q->pop()) {
-                std::cout << "port 9000 got: ";
                 std::cout.write(reinterpret_cast<const char*>(payload->data()), payload->size());
-                std::cout << std::endl;
             }
         }
 

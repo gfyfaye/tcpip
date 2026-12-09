@@ -6,6 +6,7 @@
 #include "checksum.h"
 #include "debug.h"
 #include "retransmit.h"
+#include "out_of_order.h"
 
 //for each socket connection
 enum class TCPState {
@@ -13,6 +14,7 @@ enum class TCPState {
     SYN_RECEIVED,
     ESTABLISHED,
     CLOSE_WAIT,
+    LAST_ACK, //for after FIN is sent
     CLOSED
 };
 
@@ -62,6 +64,7 @@ struct Tcb {
     uint16_t RCV_WND; //buffer space available - flow control
     std::vector<uint8_t> recv_buffer;
     Retransmitter retransmitter;
+    Order order;
     uint8_t peer_mac[6] = {}; //client's MAC, saved at SYN so we can send without an incoming packet
 };
 
@@ -138,12 +141,13 @@ void send_tcp_reply(int fd, EthernetHeader* eth, TcpHeader* tcp, Tcb& tcb, uint8
                      uint32_t src_ip, uint32_t dest_ip, uint8_t reply_flags,
                      const uint8_t* payload_ptr, ssize_t payload_length) {
     uint32_t seq = (reply_flags & 0x02) ? tcb.SND_UNA : tcb.SND_NXT;
+    if (reply_flags & 0x01) seq = tcb.SND_NXT - 1; //if fin, we need to find FIN's seq # 
     send_segment(fd, local_mac, eth->src_mac, dest_ip, src_ip,
                  ntohs(tcp->dest_port), ntohs(tcp->src_port),
                  seq, tcb.RCV_NXT, reply_flags, tcb.RCV_WND, payload_ptr, payload_length);
 }
 
-//resend an unACKed segment; no incoming packet, so everything comes from key + tcb + seg
+//resend an unACKed segment - no incoming packet, so everything comes from key + tcb + seg
 void send_retransmit(int fd, const uint8_t* local_mac, const ConnectionKey& key, const Tcb& tcb, const Segment& seg) {
     LOG("retransmitting seq " << seg.seq_num);
     send_segment(fd, local_mac, tcb.peer_mac, key.dest_ip, key.src_ip,
@@ -219,10 +223,11 @@ void handle_tcp (int fd, uint8_t* packet, ssize_t n, uint32_t src_ip, uint32_t d
         tcb.SND_NXT = 1;
         tcb.SND_UNA = 0; //we expect 0 back
         tcb.RCV_WND = WINDOW_CAPACITY;
-        std::memcpy(tcb.peer_mac, eth->src_mac, 6); //remember who to send to for retransmits
+        std::memcpy(tcb.peer_mac, eth->src_mac, 6);
         should_reply = true;
         reply_flags = 0x12;
 
+        tcb.order.start(tcb.RCV_NXT); // order starts expecting next byte, right aafter this SYN
     }
 
     //abort
@@ -232,31 +237,48 @@ void handle_tcp (int fd, uint8_t* packet, ssize_t n, uint32_t src_ip, uint32_t d
     }
     //close connection
     else if (FIN) {
-        tcb.RCV_NXT += 1;
-        tcb.state = TCPState::CLOSE_WAIT;
+        if (tcb.state != TCPState::LAST_ACK) { //first time we recv a FIN
+            tcb.RCV_NXT += 1;
+            tcb.state = TCPState::LAST_ACK;    //close our side, wait for another ACK
+            tcb.SND_NXT += 1;
+        }
+        //if we recv yet another FIN, prob need to resend our reply
         should_reply = true;
-        reply_flags = 0x10;
+        reply_flags = 0x11; //FIN + ACK
     }
     else if (ACK && payload_length > 0 && tcb.state == TCPState::ESTABLISHED) {
-        if (seq_num == tcb.RCV_NXT) {
-            tcb.recv_buffer.insert(tcb.recv_buffer.end(), payload_ptr, payload_ptr + payload_length);
-            tcb.RCV_NXT += payload_length;
+        // hand the client's seg to Order
+        Segment incoming = {seq_num, std::vector<uint8_t>(payload_ptr, payload_ptr + payload_length)};
+        tcb.order.arrival(incoming);
+        tcb.RCV_NXT = tcb.order.rcv_nxt(); // order owns RCV_NXT now but we needa copy it for the acks we send here
 
-            //echo: send_segment copies the payload into its own frame, so no memmove needed
-            send_tcp_reply(fd, eth, tcp, tcb, local_mac, src_ip, dest_ip, 0x18, payload_ptr, payload_length); //PSH+ACK
+        //
+        std::vector<uint8_t> ready = tcb.order.take_delivered(); //all ready items since this ack arrived
+
+        if (!ready.empty()) { //if there is actually something ready
+            tcb.recv_buffer.insert(tcb.recv_buffer.end(), ready.begin(), ready.end()); //contents of ready go into recv buffer 
+
+            send_tcp_reply(fd, eth, tcp, tcb, local_mac, src_ip, dest_ip, 0x18, ready.data(), ready.size()); //PSH+ACK
             //keep a copy until the client ACKs it
-            tcb.retransmitter.add(tcb.SND_NXT, now_ns(), payload_ptr, payload_length);
-            tcb.SND_NXT += payload_length;
+            tcb.retransmitter.add(tcb.SND_NXT, now_ns(), ready.data(), ready.size()); 
+            tcb.SND_NXT += ready.size(); //!!!
             return;
-        }     
-    
+        }
+
+        //nothing delivered (early or dupe), plain ACK repeats RCV_NXT
         should_reply = true;
         reply_flags = 0x10; //ACK
     }
 
     //last part of handshake
     else if (ACK && !SYN) {
-        if (ack_num != tcb.SND_NXT) { //check the ACK matches SYN # we expect to receive next
+        if (tcb.state == TCPState::LAST_ACK) {  //final ACK of the close connection
+            if (ack_num == tcb.SND_NXT) {
+                connection_table.erase(key);    //free the tcb
+            }
+            return;
+        }
+        if (ack_num != tcb.SND_NXT) { //does ACK matches SYN # we expect to rcv next
             LOG("unexpected ACK");
             return;
         }
@@ -266,6 +288,7 @@ void handle_tcp (int fd, uint8_t* packet, ssize_t n, uint32_t src_ip, uint32_t d
 
     if (should_reply) {
         //plain ACK - no payload
+
         send_tcp_reply(fd, eth, tcp, tcb, local_mac, src_ip, dest_ip, reply_flags, nullptr, 0);
     }
 }
