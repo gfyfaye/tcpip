@@ -1,12 +1,21 @@
 import socket
 import time
+import argparse
 
 SERVER_HOST = '10.0.0.5' #server's ip addr
 SERVER_PORT = 9000 #server's port
-COUNT = 100 #target connections to reach
 TIMEOUT_SECONDS = 5.0
 connections = []
 recv_match = 0
+
+parser = argparse.ArgumentParser()
+
+parser.add_argument("-n", "--num", type=int, default=100)
+args = parser.parse_args()
+
+COUNT = args.num
+
+print(f"Running {args.num} connections")
 
 try: 
     #go in a loop and connect on 1k ports, let socket library find the rihgt one to use
@@ -45,13 +54,25 @@ try:
 
 finally:
     for conn in connections:
-        conn.close()
+        try:
+            conn.shutdown(socket.SHUT_WR)
+            while conn.recv(4096):
+                pass
+            conn.close()
+        except TimeoutError:
+            print(f"Socket {idx} timed out")
+        except OSError as e:
+            print(f"Socket {idx} error {e}")
+            
     connections.clear()
 
-    print(f"Receive matches we found {recv_match} out of {COUNT} connections")
-    print(f"Avg time to open a connection is {(t1-t0)/COUNT/1000:.1f} µs per connection")
-    print(f"Avg time to send a message is {(t2-t1)/COUNT/1000:.1f} µs per connection")
-    print(f"Avg time to recv a message is {(t3-t2)/COUNT/1000:.1f} µs per connection")
+t4 = time.perf_counter_ns()
+
+print(f"Receive matches we found {recv_match} out of {COUNT} connections")
+print(f"Avg time to open a connection is {(t1-t0)/COUNT/1000:.1f} µs per connection")
+print(f"Avg time to send a message is {(t2-t1)/COUNT/1000:.1f} µs per connection")
+print(f"Avg time to recv a message is {(t3-t2)/COUNT/1000:.1f} µs per connection")
+print(f"Avg time to close a connection is {(t4-t3)/COUNT/1000:.1f} µs per connection")
 
 
 # Receive matches we found 1000 out of 1000 connections
